@@ -1,0 +1,740 @@
+From ee549a2ed04164407f4f897be3bf545f32579c5c Mon Sep 17 00:00:00 2001
+From: Jeremy Harris <jgh146exb@wizmail.org>
+Date: Thu, 12 Dec 2024 16:16:28 +0000
+Subject: [PATCH] Call notquite ACL for synprot-error limit.  Bug 3092
+
+---
+ doc/ChangeLog |   3 ++
+ src/daemon.c      |  37 +++++++-------
+ src/functions.h   |   2 +-
+ src/globals.c     |   2 +-
+ src/globals.h     |   2 +-
+ src/receive.c     |  36 +++++++------
+ src/smtp_in.c     | 114 +++++++++++++++++++++++++++---------------
+ src/structs.h     |   2 +-
+ src/tls-gnu.c     |   6 +++
+ src/tls-openssl.c |   4 +-
+ test/log/0901         |   1 -
+ test/stderr/0022      |   3 ++
+ test/stderr/0044      |   2 +
+ test/stderr/0275      |   1 +
+ test/stderr/0278      |   1 +
+ test/stderr/0294      |   2 +
+ test/stderr/0303      |   2 +
+ test/stderr/0317      |   2 +
+ test/stderr/0361      |   1 +
+ test/stderr/0371      |   1 +
+ test/stderr/0386      |   2 +
+ test/stderr/0402      |   1 +
+ test/stderr/0403      |   2 +
+ test/stderr/0408      |   1 +
+ test/stderr/0465      |   2 +
+ test/stderr/0471      |   6 +++
+ test/stderr/0487      |   1 +
+ test/stderr/0489      |   8 +++
+ test/stderr/0575      |   1 +
+ test/stderr/0628      |   2 +
+ test/stderr/2202      |   1 +
+ test/stderr/2600      |   1 +
+ test/stderr/2610      |   1 +
+ test/stderr/2620      |   1 +
+ test/stderr/4155      |   2 +
+ test/stderr/5004      |   1 +
+ test/stderr/5005      |   4 ++
+ test/stderr/5006      |   1 +
+ 38 files changed, 183 insertions(+), 79 deletions(-)
+
+--- a/doc/ChangeLog
++++ b/doc/ChangeLog
+@@ -1,9 +1,13 @@
+ This document describes *changes* to previous versions, that might
+ affect Exim's operation, with an unchanged configuration file.  For new
+ options, and new features, see the NewStuff file next to this ChangeLog.
+ 
++JH/19 Bug 3092: Call acl_smtp_notquit for drops associated with the
++      smtp_max_synprot_errors limit.
++
++
+ Exim version 4.100.2
+ --------------------
+ 
+ This is a security release.
+ 
+--- a/src/daemon.c
++++ b/src/daemon.c
+@@ -550,29 +550,17 @@ if (pid == 0)
+     DEBUG(D_any)
+       debug_printf("Process %d is ready for new message\n", (int)getpid());
+ 
+     /* Smtp_setup_msg() returns 0 on QUIT or if the call is from an
+     unacceptable host or if an ACL "drop" command was triggered, -1 on
+-    connection lost, and +1 on validly reaching DATA. Receive_msg() almost
+-    always returns TRUE when smtp_input is true; just retry if no message was
+-    accepted (can happen for invalid message parameters). However, it can yield
+-    FALSE if the connection was forcibly dropped by the DATA ACL. */
++    connection lost or synprot-error, and +1 on validly reaching DATA.
++    Receive_msg() almost always returns TRUE when smtp_input is true; just retry
++    if no message was accepted (can happen for invalid message parameters).
++    However, it can yield FALSE if the connection was forcibly dropped by the
++    DATA ACL. */
+ 
+-    if ((rc = smtp_setup_msg()) > 0)
+-      {
+-      BOOL ok = receive_msg(FALSE);
+-      search_tidyup();                    /* Close cached databases */
+-      if (!ok)                            /* Connection was dropped */
+-        {
+-	cancel_cutthrough_connection(TRUE, US"receive dropped");
+-        mac_smtp_fflush();
+-        smtp_log_no_mail();               /* Log no mail if configured */
+-        exim_underbar_exit(EXIT_SUCCESS);
+-        }
+-      if (!message_id[0]) continue;	/* No message was accepted */
+-      }
+-    else				/* bad smtp_setup_msg() */
++    if ((rc = smtp_setup_msg()) <= 0)		/* bad smtp_setup_msg() */
+       {
+       if (smtp_out)
+ 	{
+ 	int fd = fileno(smtp_in);
+ 	uschar buf[128];
+@@ -590,10 +578,23 @@ if (pid == 0)
+       active TCP closer hence get the TCP_WAIT endpoint? */
+       DEBUG(D_receive) debug_printf("SMTP>>(close on process exit)\n");
+       exim_underbar_exit(rc ? EXIT_FAILURE : EXIT_SUCCESS);
+       }
+ 
++     {
++      BOOL ok = receive_msg(FALSE);
++      search_tidyup();                    /* Close cached databases */
++      if (!ok)                            /* Connection was dropped */
++        {
++	cancel_cutthrough_connection(TRUE, US"receive dropped");
++        mac_smtp_fflush();
++        smtp_log_no_mail();               /* Log no mail if configured */
++        exim_underbar_exit(EXIT_SUCCESS);
++        }
++      if (!message_id[0]) continue;	/* No message was accepted */
++     }
++
+     /* Show the recipients when debugging */
+ 
+     DEBUG(D_receive)
+       {
+       if (sender_address)
+--- a/src/functions.h
++++ b/src/functions.h
+@@ -532,11 +532,11 @@ extern void    smtp_log_no_mail(void);
+ extern void    smtp_message_code(uschar **, int *, uschar **, uschar **, BOOL);
+ extern void    smtp_proxy_tls(void *, uschar *, size_t, int *, int, const uschar *) NORETURN;
+ extern BOOL    smtp_read_response(void *, uschar *, int, int, int);
+ extern void   *smtp_reset(void *);
+ extern void    smtp_respond(uschar *, int, BOOL, uschar *);
+-extern void    smtp_notquit_exit(uschar *, uschar *, uschar *, ...);
++extern void    smtp_notquit_exit(const uschar *, uschar *, const uschar *, ...);
+ extern void    smtp_port_for_connect(host_item *, int);
+ extern void    smtp_send_prohibition_message(int, uschar *);
+ extern int     smtp_setup_msg(void);
+ extern int     smtp_sock_connect(smtp_connect_args *, int, const blob *);
+ extern BOOL    smtp_start_session(void);
+--- a/src/globals.c
++++ b/src/globals.c
+@@ -1520,11 +1520,11 @@ int     smtp_mailcmd_count     = 0;
+ int     smtp_mailcmd_max       = -1;
+ FILE   *smtp_out               = NULL;
+ uschar *smtp_etrn_command      = NULL;
+ int     smtp_max_synprot_errors= 3;
+ int     smtp_max_unknown_commands = 3;
+-uschar *smtp_notquit_reason    = NULL;
++const uschar *smtp_notquit_reason = NULL;
+ unsigned smtp_peer_options     = 0;
+ unsigned smtp_peer_options_wrap= 0;
+ uschar *smtp_ratelimit_hosts   = NULL;
+ uschar *smtp_ratelimit_mail    = NULL;
+ uschar *smtp_ratelimit_rcpt    = NULL;
+--- a/src/globals.h
++++ b/src/globals.h
+@@ -1008,11 +1008,11 @@ extern int     smtp_load_reserve;      /
+ extern int     smtp_mailcmd_count;     /* Count of MAIL commands */
+ extern int     smtp_mailcmd_max;       /* Limit for MAIL commands */
+ extern int     smtp_max_synprot_errors;/* Max syntax/protocol errors */
+ extern int     smtp_max_unknown_commands; /* As it says */
+ extern uschar *smtp_names[];	       /* decode for command codes */
+-extern uschar *smtp_notquit_reason;    /* Global for disconnect reason */
++extern const uschar *smtp_notquit_reason; /* Global for disconnect reason */
+ extern FILE   *smtp_out;               /* Incoming SMTP output file */
+ extern uschar *smtp_ratelimit_hosts;   /* Rate limit these hosts */
+ extern uschar *smtp_ratelimit_mail;    /* Parameters for MAIL limiting */
+ extern uschar *smtp_ratelimit_rcpt;    /* Parameters for RCPT limiting */
+ extern uschar *smtp_read_error;        /* Message for SMTP input error */
+--- a/src/receive.c
++++ b/src/receive.c
+@@ -679,11 +679,11 @@ register int linelength = 0;
+ if (!f.dot_ends)
+   {
+   int last_ch = '\n';
+ 
+   for ( ;
+-       log_close_chk(), (ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) != EOF;
++       log_close_chk(), (ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) >= 0;
+        last_ch = ch)
+     {
+     if (ch == 0) body_zerocount++;
+     if (last_ch == '\r' && ch != '\n')
+       {
+@@ -722,11 +722,11 @@ if (!f.dot_ends)
+ 
+ /* Handle the case when a dot on a line on its own, or EOF, terminates. */
+ 
+ ch_state = 1;
+ 
+-while (log_close_chk(), (ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) != EOF)
++while (log_close_chk(), (ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) >= 0)
+   {
+   if (ch == 0) body_zerocount++;
+   switch (ch_state)
+     {
+     case 0:                         /* Normal state (previous char written) */
+@@ -845,11 +845,11 @@ read_message_data_smtp(FILE * fout)
+ {
+ enum { s_linestart, s_normal, s_had_cr, s_had_nl_dot, s_had_dot_cr } ch_state =
+ 	      s_linestart;
+ int linelength = 0, ch;
+ 
+-while ((ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) != EOF)
++while ((ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) >= 0)
+   {
+   if (ch == 0) body_zerocount++;
+   switch (ch_state)
+     {
+     case s_linestart:			/* After LF or CRLF */
+@@ -1922,11 +1922,11 @@ for (first_line_ended_crlf = TRUE_UNSET;
+       smtp_reply = handle_lost_connection(US" (header)");
+       smtp_yield = FALSE;
+       goto TIDYUP;                       /* Skip to end of function */
+       }
+     else if (ch == ERR)
+-      goto TIDYUP;
++      goto CONN_GONE;
+ 
+   /* See if we are at the current header's size limit - there must be at least
+   four bytes left. This allows for the new character plus a zero, plus two for
+   extra insertions when we are playing games with dots and carriage returns. If
+   we are at the limit, extend the text buffer. This could have been done
+@@ -1993,18 +1993,20 @@ for (first_line_ended_crlf = TRUE_UNSET;
+   empty header, and set next = NULL to indicate no data line. */
+ 
+   if (f.dot_ends && ptr == 0 && ch == '.')
+     {
+     /* leading dot while in headers-read mode */
+-    ch = (receive_getc)(GETC_BUFFER_UNLIMITED);
++    if ((ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) < 0)
++      goto CONN_GONE;
+     if (ch == '\n' && first_line_ended_crlf == TRUE /* and not TRUE_UNSET */ )
+     		/* dot, LF  but we are in CRLF mode.  Attack? */
+       ch = ' ';	/* replace the LF with a space */
+ 
+     else if (ch == '\r')
+       {
+-      ch = (receive_getc)(GETC_BUFFER_UNLIMITED);
++      if ((ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) < 0)
++	goto CONN_GONE;
+       if (ch != '\n')
+         {
+ 	if (ch >= 0) receive_ungetc(ch);
+         ch = '\r';              /* Revert to CR */
+         }
+@@ -2031,11 +2033,12 @@ for (first_line_ended_crlf = TRUE_UNSET;
+   /* If CR is immediately followed by LF, end the line, ignoring the CR, and
+   remember this case if this is the first line ending. */
+ 
+   if (ch == '\r')
+     {
+-    ch = (receive_getc)(GETC_BUFFER_UNLIMITED);
++    if ((ch = (receive_getc)(GETC_BUFFER_UNLIMITED)) < 0)
++      goto CONN_GONE;
+     if (ch == '\n')
+       {
+       if (first_line_ended_crlf == TRUE_UNSET)
+ 	first_line_ended_crlf = TRUE;
+       goto EOL;
+@@ -4335,16 +4338,14 @@ if (  smtp_input && sender_host_address
+    && !receive_hasc())
+   {
+   if (poll_one_fd(fileno(smtp_in), POLLIN, 0) != 0)
+     {
+     int c = (receive_getc)(GETC_BUFFER_UNLIMITED);
+-    if (c != EOF) (receive_ungetc)(c);
++    if (c >= 0) (receive_ungetc)(c);
+     else
+       {
+       smtp_notquit_exit(US"connection-lost", NULL, NULL);
+-      smtp_reply = US"";    /* No attempt to send a response */
+-      smtp_yield = FALSE;   /* Nothing more on this connection */
+ 
+       /* Re-use the log line workspace */
+ 
+       gstring_reset(g);
+       g = string_cat(g, US"SMTP connection lost after final dot");
+@@ -4355,11 +4356,11 @@ if (  smtp_input && sender_host_address
+ 
+       Uunlink(spool_name);
+       Uunlink(spool_fname(US"input", message_subdir, message_id, US"-H"));
+       Uunlink(spool_fname(US"msglog", message_subdir, message_id, US""));
+ 
+-      goto TIDYUP;
++      goto CONN_GONE;
+       }
+     }
+   }
+ 
+ /* The connection has not gone away; we really are going to take responsibility
+@@ -4462,17 +4463,24 @@ a temp-reject.  We do not want to close
+ we want to hold the lock until we know that logging worked.
+ Could we make this less likely by doing an fdatasync() just after the fflush()?
+ That seems like a good thing on data-security grounds, but how much will it hit
+ performance? */
+ 
+-
+ goto TIDYUP;
+ 
++
++CONN_GONE:
++  smtp_reply = US"";    /* No attempt to send a response */
++  smtp_yield = FALSE;   /* Nothing more on this connection */
++  goto TIDYUP;
++
+ NOT_ACCEPTED:
+-message_id[0] = 0;				/* Indicate no message accepted */
++  message_id[0] = 0;			/* Indicate no message accepted */
+ 
+ TIDYUP:
++DEBUG(D_receive) debug_printf("%s: tidyup\n", __FUNCTION__);
++
+ process_info[process_info_len] = 0;			/* Remove message id */
+ if (spool_data_file && cutthrough_done == NOT_TRIED)
+   {
+   if (fclose(spool_data_file))				/* Frees the lock */
+     {
+--- a/src/smtp_in.c
++++ b/src/smtp_in.c
+@@ -154,18 +154,16 @@ static struct {
+ #ifndef DISABLE_PIPE_CONNECT
+   BOOL pipe_connect_acceptable		:1;
+ #endif
+   BOOL rcpt_smtp_response_same		:1;
+   BOOL rcpt_in_progress			:1;
+-  BOOL smtp_exit_function_called	:1;
+ #ifdef SUPPORT_I18N
+   BOOL smtputf8_advertised		:1;
+ #endif
+ } fl = {
+   .helo_verify_required = FALSE,
+   .helo_verify = FALSE,
+-  .smtp_exit_function_called = FALSE,
+ };
+ 
+ static auth_instance *authenticated_by;
+ static int  count_nonmail;
+ static int  nonmail_command_count;
+@@ -322,10 +320,19 @@ static env_mail_type_t env_mail_type_lis
+ #endif
+     /* keep this the last entry */
+     { US"NULL",   ENV_MAIL_OPT_NULL,   FALSE },
+   };
+ 
++/* State names for debug of chunking */
++
++static const uschar * chunking_states[] = {
++  [CHUNKING_NOT_OFFERED] =	US"not-offered",
++  [CHUNKING_OFFERED] =		US"offered",
++  [CHUNKING_ACTIVE] =		US"active",
++  [CHUNKING_LAST] =		US"last" };
++
++
+ /* When reading SMTP from a remote host, we have to use our own versions of the
+ C input-reading functions, in order to be able to flush the SMTP output only
+ when about to read more data from the socket. This is the only way to get
+ optimal performance when the client is using pipelining. Flushing for every
+ command causes a separate packet and reply packet each time; saving all the
+@@ -733,12 +740,12 @@ Returns:    the next character or ERR, E
+ */
+ 
+ int
+ bdat_getc(unsigned lim)
+ {
+-uschar * user_msg = NULL;
+-uschar * log_msg;
++uschar * user_msg = NULL, * log_msg;
++int rc;
+ 
+ for(;;)
+   {
+ #ifndef DISABLE_DKIM
+   unsigned dkim_save;
+@@ -786,11 +793,12 @@ for(;;)
+     return EOD;
+     }
+ 
+   smtp_printf("250 %u byte chunk received\r\n", SP_NO_MORE, chunking_datasize);
+   chunking_state = CHUNKING_OFFERED;
+-  DEBUG(D_receive) debug_printf("chunking state %d\n", (int)chunking_state);
++  DEBUG(D_receive)
++    debug_printf("chunking state '%s'\n", chunking_states[chunking_state]);
+ 
+   /* Expect another BDAT cmd from input. RFC 3030 says nothing about
+   QUIT, RSET or NOOP but handling them seems obvious */
+ 
+ next_cmd:
+@@ -799,18 +807,18 @@ next_cmd:
+     default:
+       (void) synprot_error(L_smtp_protocol_error, 503, NULL,
+ 	US"only BDAT permissible after non-LAST BDAT");
+ 
+   repeat_until_rset:
+-      switch(smtp_read_command(TRUE, 1))
++      switch(rc = smtp_read_command(TRUE, 1))
+ 	{
+ 	case QUIT_CMD:	smtp_quit_handler(&user_msg, &log_msg);	/*FALLTHROUGH */
+ 	case EOF_CMD:	return EOF;
+ 	case RSET_CMD:	smtp_rset_handler(); return ERR;
+ 	default:	if (synprot_error(L_smtp_protocol_error, 503, NULL,
+ 					  US"only RSET accepted now") > 0)
+-			  return EOF;
++			  return ERR;
+ 			goto repeat_until_rset;
+ 	}
+ 
+     case QUIT_CMD:
+       smtp_quit_handler(&user_msg, &log_msg);
+@@ -838,12 +846,12 @@ next_cmd:
+ 	return ERR;
+ 	}
+       chunking_state = strcmpic(smtp_cmd_data+n, US"LAST") == 0
+ 	? CHUNKING_LAST : CHUNKING_ACTIVE;
+       chunking_data_left = chunking_datasize;
+-      DEBUG(D_receive) debug_printf("chunking state %d, %d bytes\n",
+-				    (int)chunking_state, chunking_data_left);
++      DEBUG(D_receive) debug_printf("chunking state '%s', %d bytes\n",
++			chunking_states[chunking_state], chunking_data_left);
+ 
+       if (chunking_datasize == 0)
+ 	if (chunking_state == CHUNKING_LAST)
+ 	  return EOD;
+ 	else
+@@ -894,11 +902,12 @@ while (chunking_data_left)
+   if (!bdat_getbuf(&n)) break;
+   }
+ 
+ bdat_pop_receive_functions();
+ chunking_state = CHUNKING_OFFERED;
+-DEBUG(D_receive) debug_printf("chunking state %d\n", (int)chunking_state);
++DEBUG(D_receive)
++  debug_printf("chunking state '%s'\n", chunking_states[chunking_state]);
+ }
+ 
+ 
+ static inline void
+ bdat_push_receive_functions(void)
+@@ -1197,24 +1206,36 @@ Returns:       a code identifying the co
+ */
+ 
+ static int
+ smtp_read_command(BOOL check_sync, unsigned buffer_lim)
+ {
+-int c;
+-int ptr = 0;
++int ptr = 0, c, rc;
+ BOOL hadnull = FALSE;
+ 
+ had_command_timeout = 0;
+ os_non_restarting_signal(SIGALRM, command_timeout_handler);
+ 
+-while ((c = (receive_getc)(buffer_lim)) != '\n' && c != EOF)
++/* Read up to end of line */
++
++while ((c = (receive_getc)(buffer_lim)) != '\n')
+   {
+-  if (ptr >= SMTP_CMD_BUFFER_SIZE)
++  /* If hit end of file, return pseudo EOF command. Whether we have a
++  part-line already read doesn't matter, since this is an error state. */
++
++  if (c < 0 || ptr >= SMTP_CMD_BUFFER_SIZE)
+     {
+     os_non_restarting_signal(SIGALRM, sigalrm_handler);
+-    return OTHER_CMD;
++    /* c could be EOF, ERR, or a good (positive) value overflowing the buffer */
++    DEBUG(D_receive)
++      if (c < 0)
++	debug_printf("SMTP(%s)<<\n", c == EOF ? "closed" : "error");
++      else
++	debug_printf("SMTP(overflow)<< '%.*s'\n",
++		      SMTP_CMD_BUFFER_SIZE, smtp_cmd_buffer);
++    return c == EOF ? EOF_CMD : OTHER_CMD;
+     }
++
+   if (c == 0)
+     {
+     hadnull = TRUE;
+     c = '?';
+     }
+@@ -1222,15 +1243,10 @@ while ((c = (receive_getc)(buffer_lim))
+   }
+ 
+ receive_linecount++;    /* For BSMTP errors */
+ os_non_restarting_signal(SIGALRM, sigalrm_handler);
+ 
+-/* If hit end of file, return pseudo EOF command. Whether we have a
+-part-line already read doesn't matter, since this is an error state. */
+-
+-if (c == EOF) return EOF_CMD;
+-
+ /* Remove any CR and white space at the end of the line, and terminate the
+ string. */
+ 
+ while (ptr > 0 && isspace(smtp_cmd_buffer[ptr-1])) ptr--;
+ smtp_cmd_buffer[ptr] = 0;
+@@ -1294,13 +1310,13 @@ for (smtp_cmd_list * p = cmd_list; p < c
+       if (count_nonmail && ++nonmail_command_count > smtp_accept_max_nonmail)
+         return TOO_MANY_NONMAIL_CMD;
+       }
+ 
+     /* If there is data for a command that does not expect it, generate the
+-    error here. */
++    error here. Otherwise, return the command code. */
+ 
+-    return (p->has_arg || *smtp_cmd_data == 0)? p->cmd : BADARG_CMD;
++    return p->has_arg || *smtp_cmd_data == 0 ? p->cmd : BADARG_CMD;
+     }
+   }
+ 
+ #ifdef SUPPORT_PROXY
+ /* Only allow QUIT command if Proxy Protocol parsing failed */
+@@ -2001,10 +2017,11 @@ while (done <= 0)
+       break;
+ 
+ 
+     case QUIT_CMD:
+       f.smtp_in_quit = TRUE;
++    case OTHER_CMD:
+     case EOF_CMD:
+       done = 2;
+       break;
+ 
+ 
+@@ -2158,11 +2175,11 @@ synprot_error_count = unknown_command_co
+ smtp_delay_mail = smtp_rlm_base;
+ fl.auth_advertised = FALSE;
+ f.smtp_in_pipelining_advertised = f.smtp_in_pipelining_used = FALSE;
+ f.pipelining_enable = TRUE;
+ sync_cmd_limit = NON_SYNC_CMD_NON_PIPELINING;
+-fl.smtp_exit_function_called = FALSE;    /* For avoiding loop in not-quit exit */
++smtp_notquit_reason = NULL;		/* For avoiding loop in not-quit exit */
+ 
+ /* If receiving by -bs from a trusted user, or testing with -bh, we allow
+ authentication settings from -oMaa to remain in force. */
+ 
+ if (!host_checking && !f.sender_host_notsocket)
+@@ -2800,10 +2817,11 @@ int yield = -1;
+ 
+ log_write(type, LOG_MAIN, "SMTP %s error in \"%s\" %s %s",
+   type == L_smtp_syntax_error ? "syntax" : "protocol",
+   string_printing(smtp_cmd_buffer), host_and_ident(TRUE), errmess);
+ 
++GET_OPTION("smtp_max_synprot_errors");
+ if (++synprot_error_count > smtp_max_synprot_errors)
+   {
+   yield = 1;
+   log_write(0, LOG_MAIN|LOG_REJECT, "SMTP call from %s dropped: too many "
+     "syntax or protocol errors (last command was \"%s\", %Y)",
+@@ -2812,14 +2830,24 @@ if (++synprot_error_count > smtp_max_syn
+     );
+   }
+ 
+ if (code > 0)
+   {
+-  smtp_printf("%d%c%s%s%s\r\n", SP_NO_MORE, code, yield == 1 ? '-' : ' ',
++  BOOL more = yield == 1;
++  smtp_printf("%d%c%s%s%s\r\n", more, code, more ? '-' : ' ',
+     data ? data : US"", data ? US": " : US"", errmess);
+-  if (yield == 1)
+-    smtp_printf("%d Too many syntax or protocol errors\r\n", SP_NO_MORE, code);
++  if (more)
++    {
++    smtp_notquit_exit(US"bad-command-synprot", string_sprintf("%d", code),
++		      US"Too many syntax or protocol errors");
++    DEBUG(D_any) debug_printf_indent("SMTP(close)>>\n");
++#ifndef DISABLE_TLS
++    tls_close(NULL, TLS_SHUTDOWN_WAIT);
++#endif
++    (void) fclose(smtp_in);
++    (void) fclose(smtp_out);
++    }
+   }
+ 
+ return yield;
+ }
+ 
+@@ -3177,11 +3205,11 @@ smtp_notquit_exit(US"acl-drop", NULL, NU
+ 
+ /* An overenthusiastic fail2ban/iptables implimentation has been seen to result
+ in the TCP conn staying open, and retrying, despite this process exiting. A
+ malicious client could possibly do the same, tying up server netowrking
+ resources. Close the socket explicitly to try to avoid that (there's a note in
+-the Linux socket(7) manpage, SO_LINGER para, to the effect that exim() without
++the Linux socket(7) manpage, SO_LINGER para, to the effect that exit() without
+ close() results in the socket always lingering). */
+ 
+ (void) poll_one_fd(fileno(smtp_in), POLLIN, 200);
+ DEBUG(D_any) debug_printf_indent("SMTP(close)>>\n");
+ (void) fclose(smtp_in);
+@@ -3217,41 +3245,45 @@ Arguments:
+ 
+ Returns:          Nothing
+ */
+ 
+ void
+-smtp_notquit_exit(uschar *reason, uschar *code, uschar *defaultrespond, ...)
++smtp_notquit_exit(const uschar * reason, uschar * code,
++  const uschar * defaultrespond, ...)
+ {
+ int rc;
+ uschar *user_msg = NULL;
+ uschar *log_msg = NULL;
+ 
+-/* Check for recursive call */
+-
+-if (fl.smtp_exit_function_called)
+-  {
+-  log_write(0, LOG_PANIC, "smtp_notquit_exit() called more than once (%s)",
+-    reason);
++/* When a bad-command-excess is seen in the CHUNKING sub-handler, it only
++reports as EOF to the toplevel command loop - which handles EOF for the
++traditional DATA mode and calls here because the line dropped. Maybe we
++should complexify that reporting value?  For now just ignore the second call
++we get when the line goes on to drop when CHUNKING. */
++
++if (smtp_notquit_reason)
++  {
++#ifdef notdef
++  log_write(0, LOG_PANIC,
++    "smtp_notquit_exit() called more than once (%s, prev: %s)",
++    reason, smtp_notquit_reason);
++#endif
+   return;
+   }
+-fl.smtp_exit_function_called = TRUE;
++smtp_notquit_reason = reason;
+ 
+ /* Call the not-QUIT ACL, if there is one, unless no reason is given. */
+ 
+ GET_OPTION("acl_smtp_notquit");
+ if (acl_smtp_notquit && reason)
+   {
+-  smtp_notquit_reason = reason;
+   if ((rc = acl_check(ACL_WHERE_NOTQUIT, NULL, acl_smtp_notquit, &user_msg,
+ 		      &log_msg)) == ERROR)
+     log_write(0, LOG_MAIN|LOG_PANIC, "ACL for not-QUIT returned ERROR: %s",
+       log_msg);
+   }
+ 
+-/* If the connection was dropped, we certainly are no longer talking TLS */
+-tls_in.active.sock = -1;
+-
+ /* Write an SMTP response if we are expected to give one. As the default
+ responses are all internal, they should be reasonable size. */
+ 
+ if (code && defaultrespond)
+   {
+@@ -3261,11 +3293,11 @@ if (code && defaultrespond)
+     {
+     gstring * g;
+     va_list ap;
+ 
+     va_start(ap, defaultrespond);
+-    g = string_vformat(NULL, SVFMT_EXTEND|SVFMT_REBUFFER, CS defaultrespond, ap);
++    g = string_vformat(NULL, SVFMT_EXTEND|SVFMT_REBUFFER, CCS defaultrespond, ap);
+     va_end(ap);
+     smtp_printf("%s %Y\r\n", SP_NO_MORE, code, g);
+     }
+   mac_smtp_fflush();
+   }
+@@ -3682,11 +3714,11 @@ the particular host, or -1 if the connec
+ 
+ Argument: none
+ 
+ Returns:  > 0 message successfully started (reached DATA)
+           = 0 QUIT read or end of file reached or call refused
+-          < 0 lost connection
++          < 0 lost connection, or synprot error
+ */
+ 
+ int
+ smtp_setup_msg(void)
+ {
+@@ -5157,12 +5189,12 @@ while (done <= 0)
+ 	break;
+ 	}
+       chunking_state = strcmpic(smtp_cmd_data+n, US"LAST") == 0
+ 	? CHUNKING_LAST : CHUNKING_ACTIVE;
+       chunking_data_left = chunking_datasize;
+-      DEBUG(D_receive) debug_printf("chunking state %d, %d bytes\n",
+-				    (int)chunking_state, chunking_data_left);
++      DEBUG(D_receive) debug_printf("chunking state '%s', %d bytes\n",
++			chunking_states[chunking_state], chunking_data_left);
+ 
+       f.bdat_readers_wanted = TRUE; /* FIXME: redundant vs chunking_state? */
+       f.dot_ends = FALSE;
+ 
+       goto DATA_BDAT;
+--- a/src/structs.h
++++ b/src/structs.h
+@@ -60,11 +60,11 @@ typedef struct ugid_block {
+   BOOL    uid_set;
+   BOOL    gid_set;
+   BOOL    initgroups;
+ } ugid_block;
+ 
+-typedef enum {	CHUNKING_NOT_OFFERED = -1,
++typedef enum {	CHUNKING_NOT_OFFERED = 0,
+ 		CHUNKING_OFFERED,
+ 		CHUNKING_ACTIVE,
+ 		CHUNKING_LAST} chunking_state_t;
+ 
+ typedef enum {	TFO_NOT_USED = 0,
+--- a/src/tls-gnu.c
++++ b/src/tls-gnu.c
+@@ -548,10 +548,16 @@ static void
+ record_io_error(exim_gnutls_state_st *state, int rc, uschar *when, uschar *text)
+ {
+ const uschar * msg;
+ uschar * errstr;
+ 
++if (rc == GNUTLS_E_INVALID_SESSION && errno == 0)
++  {
++  DEBUG(D_tls) debug_printf("- INVALID_SESSION with zero errno\n");
++  return;
++  }
++
+ msg = rc == GNUTLS_E_FATAL_ALERT_RECEIVED
+   ? string_sprintf("A TLS fatal alert has been received: %s",
+       US gnutls_alert_get_name(gnutls_alert_get(state->session)))
+ #ifdef GNUTLS_E_PREMATURE_TERMINATION
+   : rc == GNUTLS_E_PREMATURE_TERMINATION && errno
+--- a/src/tls-openssl.c
++++ b/src/tls-openssl.c
+@@ -4760,11 +4760,13 @@ for (int left = len; left > 0;)
+     case SSL_ERROR_ZERO_RETURN:
+       log_write(0, LOG_MAIN, "SSL channel closed on write");
+       return -1;
+ 
+     case SSL_ERROR_SYSCALL:
+-      if (ct_ctx || errno != ECONNRESET || !f.smtp_in_quit)
++      if (errno == 0)
++	{ DEBUG(D_tls) debug_printf("- SSL_ERROR_SYSCALL with zero errno\n"); }
++      else if (ct_ctx || errno != ECONNRESET || !f.smtp_in_quit)
+ 	log_write(0, LOG_MAIN, "SSL_write: (from %s) syscall: %s",
+ 	  sender_fullhost ? sender_fullhost : US"<unknown>",
+ 	  strerror(errno));
+       else if (LOGGING(protocol_detail))
+ 	log_write(0, LOG_MAIN, "[%s] after QUIT, client reset TCP before"
