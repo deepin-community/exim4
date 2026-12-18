@@ -1,0 +1,27 @@
+From 49815cbb46b9d291b033ed4051c17f01a0804c09 Mon Sep 17 00:00:00 2001
+From: Todd Rinaldo <toddr@cpanel.net>
+Date: Wed, 2 Dec 2026 10:43:41 +0000
+Subject: [PATCH] Fix format for line number in store_verify_range()
+
+The die message passed the int line number to a %s conversion, so the
+log call read an int as a string pointer and would most likely crash
+instead of logging.  Use %d, as the other store-check messages do.
+---
+ src/store.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/src/store.c
++++ b/src/store.c
+@@ -1153,11 +1153,11 @@ const storeblock * b1, * b2;
+ (void)  pool_for_pointer(start, &b1, func, line);
+ if (len == 0) return;
+ 
+ (void)  pool_for_pointer(start + len - 1, &b2, func, line);
+ if (b1 != b2)
+-  log_write(0, LOG_MAIN, "memory range crosses blocks, at %s %s", func, line);
++  log_write(0, LOG_MAIN, "memory range crosses blocks, at %s %d", func, line);
+ }
+ 
+ /*************************************************
+ *                Malloc store                    *
+ *************************************************/

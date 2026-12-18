@@ -1,0 +1,245 @@
+From 8512851a8dd24d2f49a12ffa92f9780cc2be3b81 Mon Sep 17 00:00:00 2001
+From: Jeremy Harris <jgh146exb@wizmail.org>
+Date: Sat, 28 Nov 2026 17:10:19 +0000
+Subject: [PATCH] Extend iconv failure handling
+
+---
+ doc/ChangeLog |  8 ++++++++
+ src/expand.c      |  9 +++++++--
+ src/functions.h   | 18 +++++++++++++++--
+ src/store.c       | 46 +++++++++++++++++++++++++++++++++++--------
+ src/store.h       |  1 +
+ 5 files changed, 70 insertions(+), 12 deletions(-)
+
+--- a/doc/ChangeLog
++++ b/doc/ChangeLog
+@@ -1,9 +1,12 @@
+ This document describes *changes* to previous versions, that might
+ affect Exim's operation, with an unchanged configuration file.  For new
+ options, and new features, see the NewStuff file next to this ChangeLog.
+ 
++JH/01 Extend 4.100.2 fix (GCVE-25-2026-11-82-1).
++
++
+ JH/19 Bug 3092: Call acl_smtp_notquit for drops associated with the
+       smtp_max_synprot_errors limit.
+ 
+ 
+ Exim version 4.100.2
+--- a/src/expand.c
++++ b/src/expand.c
+@@ -1736,11 +1736,15 @@ for (header_line * h = header_list; h; h
+ 
+       if (gstring_length(g) >= header_insert_maxlen) break;
+       }
+ 
+ if (!found) return NULL;	/* No header found */
+-if (!g) return US"";
++if (!g)
++  {
++  *newsizep = 0;
++  return US"";
++  }
+ 
+ /* That's all we do for raw header expansion. */
+ 
+ *newsizep = g->size;
+ rawhdr = string_from_gstring(g);
+@@ -1751,11 +1755,11 @@ if (flags & FH_WANT_RAW)
+ The rfc2047_decode2() function can return an error with decoded data if the
+ charset translation fails. If decoding fails, it returns NULL. */
+ 
+ else
+   {
+-  int newsize;
++  int newsize = g->size;
+   uschar * error, * decoded = rfc2047_decode2(rawhdr,
+     check_rfc2047_length, charset, '?', NULL, &newsize, &error);
+   if (decoded && !error)
+     {
+     *newsizep = newsize;
+@@ -4766,10 +4770,11 @@ while (*s)
+ 	{
+ 	yield = g;
+ 	yield->size = newsize;
+ 	yield->ptr = len;
+ 	yield->s = US value; /* known to be in new store i.e. a copy, so deconst safe */
++	gstring_verify(yield);
+ 	}
+       else
+ 	yield = string_catn(yield, value, len);
+ 
+     continue;
+--- a/src/functions.h
++++ b/src/functions.h
+@@ -1045,13 +1045,27 @@ g->ptr = 0;
+ 
+ #define gstring_release_unused(g) \
+ 	gstring_release_unused_trc(g, __FUNCTION__, __LINE__)
+ 
+ static inline void
+-gstring_release_unused_trc(gstring * g, const char * file, unsigned line)
++gstring_release_unused_trc(gstring * g, const char * func, unsigned line)
+ {
+-if (g) store_release_above_3(g->s + (g->size = g->ptr + 1), file, line);
++if (g) store_release_above_3(g->s + (g->size = g->ptr + 1), func, line);
++}
++
++#define gstring_verify(g) \
++	gstring_verify_trc(g, __FUNCTION__, __LINE__)
++
++static inline void
++gstring_verify_trc(const gstring * g, const char * func, int line)
++{
++int i = g->size, j = g->ptr;
++const uschar * s = g->s;
++if (i >= 0 && j >= 0 && j <= i && (i == 0 || s))
++  store_verify_range(s, i, func, line);
++else
++  log_write(0, LOG_MAIN, "bad string, at %s %d", func, line);
+ }
+ 
+ 
+ /* plain string append to a growable-string */
+ 
+--- a/src/store.c
++++ b/src/store.c
+@@ -243,39 +243,57 @@ is_pointer_in_block(const storeblock * b
+ uschar * bc = US b + ALIGNED_SIZEOF_STOREBLOCK;
+ return US p >= bc && US p < bc + b->length;
+ }
+ 
+ static pooldesc *
+-pool_current_for_pointer(const void * p)
++pool_current_for_pointer(const void * p, const storeblock ** bp)
+ {
+ storeblock * b;
+ 
++/*XXX maybe worth checking the current store_pool first? */
++
+ for (quoted_pooldesc * qp = quoted_pools; qp; qp = qp->next)
+   if ((b = qp->pool.current_block) && is_pointer_in_block(b, p))
++    {
++    if (bp) *bp = b;
+     return &qp->pool;
++    }
+ 
+ for (pooldesc * pp = paired_pools; pp < paired_pools + N_PAIRED_POOLS; pp++)
+   if ((b = pp->current_block) && is_pointer_in_block(b, p))
++    {
++    if (bp) *bp = b;
+     return pp;
++    }
+ return NULL;
+ }
+ 
+ static pooldesc *
+-pool_for_pointer(const void * p, const char * func, int linenumber)
++pool_for_pointer(const void * p, const storeblock ** bp,
++  const char * func, int linenumber)
+ {
+ pooldesc * pp;
+ storeblock * b;
+ 
+-if ((pp = pool_current_for_pointer(p))) return pp;
++if ((pp = pool_current_for_pointer(p, bp)))
++  return pp;
+ 
+ for (quoted_pooldesc * qp = quoted_pools; qp; qp = qp->next)
+   for (b = qp->pool.chainbase; b; b = b->next)
+-    if (is_pointer_in_block(b, p)) return &qp->pool;
++    if (is_pointer_in_block(b, p))
++      {
++      if (bp) *bp = b;
++      return &qp->pool;
++      }
+ 
+ for (pp = paired_pools; pp < paired_pools + N_PAIRED_POOLS; pp++)
+   for (b = pp->chainbase; b; b = b->next)
+-    if (is_pointer_in_block(b, p)) return pp;
++    if (is_pointer_in_block(b, p))
++      {
++      if (bp) *bp = b;
++      return pp;
++      }
+ 
+ #ifndef COMPILE_UTILITY
+ stackdump();
+ #endif
+ log_write(0, LOG_MAIN|LOG_PANIC_DIE,
+@@ -716,11 +734,11 @@ is the one to alloc from, which breaks w
+ 
+ BOOL
+ store_extend_3(void * ptr, int oldsize, int newsize,
+    const char * func, int linenumber)
+ {
+-pooldesc * pp = pool_for_pointer(ptr, func, linenumber);
++pooldesc * pp = pool_for_pointer(ptr, NULL, func, linenumber);
+ int inc = newsize - oldsize;
+ int rounded_oldsize = oldsize;
+ 
+ if (oldsize < 0 || newsize < oldsize || newsize >= INT_MAX/2)
+   log_write(0, LOG_MAIN|LOG_PANIC_DIE,
+@@ -944,11 +962,11 @@ store_release_above_3(void * ptr, const
+ pooldesc * pp;
+ 
+ /* Search all pools' "current" blocks.  If it isn't one of those,
+ ignore it (it usually will be). */
+ 
+-if ((pp = pool_current_for_pointer(ptr)))
++if ((pp = pool_current_for_pointer(ptr, NULL)))
+   {
+   storeblock * b = pp->current_block;
+   int count, newlength;
+ 
+   /* Last store operation was not a get */
+@@ -1108,11 +1126,11 @@ Returns:	new location of data
+ 
+ void *
+ store_newblock_3(void * oldblock, int newsize, int len,
+   const char * func, int linenumber)
+ {
+-pooldesc * pp = pool_for_pointer(oldblock, func, linenumber);
++pooldesc * pp = pool_for_pointer(oldblock, NULL, func, linenumber);
+ BOOL release_ok = !is_tainted(oldblock) && pp->store_last_get == oldblock;		/*XXX why tainted not handled? */
+ uschar * newblock;
+ 
+ if (len < 0 || len > newsize)
+   log_write(0, LOG_MAIN|LOG_PANIC_DIE,
+@@ -1125,10 +1143,22 @@ if (release_ok) store_release_3(oldblock
+ return (void *)newblock;
+ }
+ 
+ 
+ 
++void
++store_verify_range(const void * start, int len, const char * func, int line)
++{
++const storeblock * b1, * b2;
++
++(void)  pool_for_pointer(start, &b1, func, line);
++if (len == 0) return;
++
++(void)  pool_for_pointer(start + len - 1, &b2, func, line);
++if (b1 != b2)
++  log_write(0, LOG_MAIN, "memory range crosses blocks, at %s %s", func, line);
++}
+ 
+ /*************************************************
+ *                Malloc store                    *
+ *************************************************/
+ 
+--- a/src/store.h
++++ b/src/store.h
+@@ -74,10 +74,11 @@ extern void *  store_get_quoted_3(int, c
+ extern void *  store_malloc_3(size_t, const char *, int)		ALLOC ALLOC_SIZE(1) WARN_UNUSED_RESULT;
+ extern rmark   store_mark_3(const char *, int);
+ extern void *  store_newblock_3(void *, int, int, const char *, int);
+ extern void    store_release_above_3(void *, const char *, int);
+ extern rmark   store_reset_3(rmark, const char *, int);
++extern void    store_verify_range(const void *, int, const char *, int);
+ 
+ #define GET_UNTAINTED	(const void *)0
+ #define GET_TAINTED	(const void *)1
+ 
+ extern int	quoter_for_address(const void *);

@@ -1,0 +1,289 @@
+Description: Fix use-after-free of the SMTP streams after an ACL drop
+ Combines upstream commits
+ d73d4529ce71ef5c54883bc1a573f8a275630cca Mon Sep 17 00:00:00 2001
+ Null out receive file-pointers after close
+ and 
+ f94aef0d415c5a9af0711bc59152090e0adb2b3b Mon Sep 17 00:00:00 2001
+ Avoid undef behaviour on closed stdio streams
+Author: Jeremy Harris <jgh146exb@wizmail.org>
+
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -3441,10 +3441,11 @@ for (; cb; cb = cb->next)
+ 	  if (*p == '/')
+ 	    {
+ 	    int fd, af, level, optname, value;
+ 	    /* If we are acting on stdin, the setsockopt may fail if stdin is not
+ 	    a socket; we can accept that, we'll just debug-log failures anyway. */
++	    if (!smtp_in) return ERROR;
+ 	    fd = fileno(smtp_in);
+ 	    if ((af = ip_get_address_family(fd)) < 0)
+ 	      {
+ 	      HDEBUG(D_acl)
+ 		debug_printf_indent("smtp input is probably not a socket [%s], not setting DSCP\n",
+--- a/src/daemon.c
++++ b/src/daemon.c
+@@ -558,11 +558,11 @@ if (pid == 0)
+     However, it can yield FALSE if the connection was forcibly dropped by the
+     DATA ACL. */
+ 
+     if ((rc = smtp_setup_msg()) <= 0)		/* bad smtp_setup_msg() */
+       {
+-      if (smtp_out)
++      if (smtp_out && smtp_in)
+ 	{
+ 	int fd = fileno(smtp_in);
+ 	uschar buf[128];
+ 
+ 	mac_smtp_fflush();
+--- a/src/exim.c
++++ b/src/exim.c
+@@ -705,13 +705,13 @@ close_unwanted(void)
+ if (smtp_input)
+   {
+ #ifndef DISABLE_TLS
+   tls_close(NULL, TLS_NO_SHUTDOWN);      /* Shut down the TLS library */
+ #endif
+-  (void)close(fileno(smtp_in));
+-  (void)close(fileno(smtp_out));
+-  smtp_in = NULL;
++  (void)close(fileno(smtp_in));		/* Not smtp_inout_fclose() here       */
++  (void)close(fileno(smtp_out));	/* as we want to discard stdio buffer */
++  smtp_out = smtp_in = NULL;
+   }
+ else
+   {
+   (void)close(0);                                          /* stdin */
+   if ((debug_selector & D_resolver) == 0) (void)close(1);  /* stdout */
+--- a/src/functions.h
++++ b/src/functions.h
+@@ -1463,10 +1463,21 @@ expand_max_rcpt(const uschar * str_max_r
+ const uschar * s = expand_cstring(str_max_rcpt);
+ int res;
+ return !s || !*s || (res = Uatoi(s)) == 0 ? UNLIMITED_ADDRS : res;
+ }
+ 
++
++
++static inline void
++smtp_inout_fclose(void)
++{
++if (smtp_in)  (void) fclose(smtp_in);
++if (smtp_out) (void) fclose(smtp_out);
++smtp_in = smtp_out = NULL;
++}
++
++
+ /******************************************************************************/
+ /* Queue-runner operations */
+ 
+ static inline BOOL
+ is_onetime_qrun(void)
+--- a/src/smtp_in.c
++++ b/src/smtp_in.c
+@@ -478,11 +478,11 @@ Return false for error or EOF.
+ static BOOL
+ smtp_refill(unsigned lim)
+ {
+ int rc, save_errno;
+ 
+-if (!smtp_out) return FALSE;
++if (!smtp_out || !smtp_in) return FALSE;
+ fflush(smtp_out);
+ if (smtp_receive_timeout > 0) ALARM(smtp_receive_timeout);
+ 
+ /* Limit amount read, so non-message data is not fed to DKIM.
+ Take care to not touch the safety NUL at the end of the buffer. */
+@@ -1072,16 +1072,17 @@ if (fl.rcpt_in_progress)
+   fl.rcpt_in_progress = FALSE;
+   }
+ 
+ /* Now write the string */
+ 
+-if (
++if (  !smtp_out
++   || (
+ #ifndef DISABLE_TLS
+-    tls_in.active.sock >= 0 ? (tls_write(NULL, gs.s, gs.ptr, more) < 0) :
++      tls_in.active.sock >= 0 ? (tls_write(NULL, gs.s, gs.ptr, more) < 0) :
+ #endif
+-    (fwrite(gs.s, gs.ptr, 1, smtp_out) == 0)
+-   )
++      (fwrite(gs.s, gs.ptr, 1, smtp_out) == 0)
++   )  )
+     smtp_write_error = -1;
+ }
+ 
+ 
+ 
+@@ -2069,10 +2070,12 @@ return FALSE;
+ 
+ #ifdef TCP_FASTOPEN
+ static void
+ tfo_in_check(void)
+ {
++if (!smtp_out)  return;
++
+ # ifdef __FreeBSD__
+ int is_fastopen;
+ socklen_t len = sizeof(is_fastopen);
+ 
+ /* The tinfo TCPOPT_FAST_OPEN bit seems unreliable, and we don't see state
+@@ -2328,12 +2331,13 @@ if (!f.sender_host_unknown)
+     of writing. So for that error, carry on - we just can't do an IP options
+     check. */
+ 
+     DEBUG(D_receive) debug_printf("checking for IP options\n");
+ 
+-    if (getsockopt(fileno(smtp_out), IPPROTO_IP, IP_OPTIONS, US (ipopt),
+-          &optlen) < 0)
++    if (  !smtp_out
++       || getsockopt(fileno(smtp_out), IPPROTO_IP, IP_OPTIONS, US ipopt,
++		    &optlen) < 0)
+       {
+       if (errno != ENOPROTOOPT)
+         {
+         log_write(0, LOG_MAIN, "getsockopt() failed from %s: %s",
+           host_and_ident(FALSE), strerror(errno));
+@@ -2452,11 +2456,11 @@ bad_srr:    break;
+ 
+   /* Set keep-alive in socket options. The option is on by default. This
+   setting is an attempt to get rid of some hanging connections that stick in
+   read() when the remote end (usually a dialup) goes away. */
+ 
+-  if (smtp_accept_keepalive && !f.sender_host_notsocket)
++  if (smtp_accept_keepalive && !f.sender_host_notsocket && smtp_out)
+     ip_keepalive(fileno(smtp_out), sender_host_address, FALSE);
+ 
+   /* If the current host matches host_lookup, set the name by doing a
+   reverse lookup. On failure, sender_host_name will be NULL and
+   host_lookup_failed will be TRUE. This may or may not be serious - optional
+@@ -2841,12 +2845,11 @@ if (code > 0)
+ 		      US"Too many syntax or protocol errors");
+     DEBUG(D_any) debug_printf_indent("SMTP(close)>>\n");
+ #ifndef DISABLE_TLS
+     tls_close(NULL, TLS_SHUTDOWN_WAIT);
+ #endif
+-    (void) fclose(smtp_in);
+-    (void) fclose(smtp_out);
++    smtp_inout_fclose();
+     }
+   }
+ 
+ return yield;
+ }
+@@ -3210,12 +3213,11 @@ resources. Close the socket explicitly t
+ the Linux socket(7) manpage, SO_LINGER para, to the effect that exit() without
+ close() results in the socket always lingering). */
+ 
+ (void) poll_one_fd(fileno(smtp_in), POLLIN, 200);
+ DEBUG(D_any) debug_printf_indent("SMTP(close)>>\n");
+-(void) fclose(smtp_in);
+-(void) fclose(smtp_out);
++smtp_inout_fclose();
+ 
+ return 2;
+ }
+ 
+ 
+@@ -3612,11 +3614,13 @@ if (  acl_smtp_quit
+ 	== ERROR)
+     log_write(0, LOG_MAIN|LOG_PANIC, "ACL for QUIT returned ERROR: %s",
+       *log_msgp);
+ 
+ #ifdef EXIM_TCP_CORK
+-(void) setsockopt(fileno(smtp_out), IPPROTO_TCP, EXIM_TCP_CORK, US &on, sizeof(on));
++if (smtp_out)
++  (void) setsockopt(fileno(smtp_out), IPPROTO_TCP, EXIM_TCP_CORK,
++		    US &on, sizeof(on));
+ #endif
+ 
+ if (*user_msgp)
+   smtp_respond(US"221", 3, SR_FINAL, *user_msgp);
+ else
+@@ -4371,11 +4375,12 @@ while (done <= 0)
+ 	}
+ 
+       /* Terminate the string (for debug), write it, and note that HELO/EHLO
+       has been seen. */
+ 
+-       {
++      if (smtp_out)
++        {
+ 	uschar * ehlo_resp;
+ 	int len = len_string_from_gstring(g, &ehlo_resp);
+ #ifndef DISABLE_TLS
+ 	if (tls_in.active.sock >= 0)
+ 	  (void) tls_write(NULL, ehlo_resp, len,
+@@ -5361,11 +5366,11 @@ while (done <= 0)
+       HAD(SCH_EXPN);
+       GET_OPTION("acl_smtp_expn");
+       rc = acl_check(ACL_WHERE_EXPN, NULL, acl_smtp_expn, &user_msg, &log_msg);
+       if (rc != OK)
+ 	done = smtp_handle_acl_fail(ACL_WHERE_EXPN, rc, user_msg, log_msg);
+-      else
++      else if (smtp_out)
+ 	{
+ 	BOOL save_log_testing_mode = f.log_testing_mode;
+ 	f.address_test_mode = f.log_testing_mode = TRUE;
+ 	(void) verify_address(deliver_make_addr(smtp_cmd_data, FALSE),
+ 	  smtp_out, vopt_is_recipient | vopt_qualify | vopt_expn, -1, -1, -1,
+@@ -5732,12 +5737,11 @@ while (done <= 0)
+       oldsignal = signal(SIGCHLD, SIG_IGN);
+ 
+       if ((pid = exim_fork(US"etrn-command")) == 0)
+ 	{
+ 	smtp_input = FALSE;       /* This process is not associated with the */
+-	(void)fclose(smtp_in);    /* SMTP call any more. */
+-	(void)fclose(smtp_out);
++	smtp_inout_fclose();	  /* SMTP call any more. */
+ 
+ 	signal(SIGCHLD, SIG_DFL);      /* Want to catch child */
+ 
+ 	/* If not serializing, do the exec right away. Otherwise, fork down
+ 	into another process. */
+--- a/src/tls-gnu.c
++++ b/src/tls-gnu.c
+@@ -3012,10 +3012,12 @@ int
+ tls_server_start(uschar ** errstr)
+ {
+ int rc;
+ exim_gnutls_state_st * state = NULL;
+ 
++if (!smtp_out) return FAIL;
++
+ /* Check for previous activation */
+ if (tls_in.active.sock >= 0)
+   {
+   tls_error(US"STARTTLS received after TLS started", US "", NULL, errstr);
+   smtp_printf("554 Already in TLS\r\n", SP_NO_MORE);
+@@ -3146,13 +3148,11 @@ if (rc != GNUTLS_E_SUCCESS)
+     (void) gnutls_alert_send_appropriate(state->session, rc);
+     gnutls_deinit(state->session);
+     millisleep(500);
+     shutdown(state->fd_out, SHUT_WR);
+     for (int i = 1024; fgetc(smtp_in) != EOF && i > 0; ) i--;	/* drain skt */
+-    (void)fclose(smtp_out);
+-    (void)fclose(smtp_in);
+-    smtp_out = smtp_in = NULL;
++    smtp_inout_fclose();
+     }
+ 
+   return FAIL;
+   }
+ 
+--- a/src/tls-openssl.c
++++ b/src/tls-openssl.c
+@@ -3490,10 +3490,12 @@ uschar * expciphers;
+ exim_openssl_state_st * dummy_statep;
+ SSL_CTX * ctx;
+ SSL * ssl;
+ static uschar peerdn[256];
+ 
++if (!smtp_out) return FAIL;
++
+ /* Check for previous activation */
+ 
+ if (tls_in.active.sock >= 0)
+   {
+   tls_error(US"STARTTLS received after TLS started", NULL, US"", errstr);
