@@ -1,0 +1,64 @@
+From b6cedb329d3b6c12a4901d163ff5e29180c373b0 Mon Sep 17 00:00:00 2001
+From: Todd Rinaldo <toddr@cpanel.net>
+Date: Tue, 1 Dec 2026 20:55:29 +0000
+Subject: [PATCH] Zero newsize for $reply_address
+
+find_variable() returned $reply_address with *newsize still set to the
+size of the raw Reply-To: (or From:) buffer, although the value it
+returns starts past leading white space, or is a shorter trimmed copy.
+When $reply_address began an expansion, the expander took over that
+pointer with the larger size, and later appends could write past the
+end of the buffer.  Zero newsize so the value is copied instead.
+
+Also stop the trailing-space test reading the byte before an empty
+value.
+---
+ src/expand.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+--- a/src/expand.c
++++ b/src/expand.c
+@@ -2142,16 +2142,25 @@ switch (vp->type)
+       s = find_header(US"from:", newsize,
+ 		exists_only ? FH_EXISTS_ONLY|FH_WANT_RAW : FH_WANT_RAW,
+ 		headers_charset);
+       }
+     if (s)
+       {
+       uschar *t;
+       Uskip_whitespace(&s);
++
++    /* The value may start past the beginning of the buffer find_header()
++    sized, or be trimmed into a shorter copy below, so that size no longer
++    describes it. Zero it so the caller copies the value instead of taking
++    over the buffer.
++    Being more clever about adjusting the size doesn't seem worthwhile. */
++
++    if (newsize) *newsize = 0;
++
+       for (t = s; *t; t++) if (*t == '\n') *t = ' ';
+       while (t > s && isspace(t[-1])) t--;
+       *t = 0;
+       }
+     return s ? s : US"";
+ 
+   case vtype_string_func:
+     {
+@@ -8401,16 +8410,17 @@ NOT_ITEM: ;
+       }
+     len = Ustrlen(value);
+     if (!yield && newsize)
+       {
+       yield = g;
+       yield->size = newsize;
+       yield->ptr = len;
+       yield->s = US value; /* known to be in new store i.e. a copy, so deconst safe */
++      gstring_verify(yield);
+       }
+     else
+       yield = string_catn(yield, value, len);
+     continue;
+     }
+ 
+   /* Else there's something wrong */
+ 
